@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <title>YOLOv11 Person Counter (ONNX)</title>
+    <script src="https://cdn.jsdelivr.net/npm/onnxruntime-web/dist/ort.min.js"></script>
+    <style>
+        body { font-family: sans-serif; text-align: center; }
+        .container { position: relative; display: inline-block; }
+        video { display: block; transform: scaleX(-1); } /* 鏡像表示 */
+        canvas { position: absolute; top: 0; left: 0; transform: scaleX(-1); }
+        #status { margin-bottom: 10px; color: green; font-weight: bold; }
+        #count-display { font-size: 24px; color: blue; font-weight: bold; margin: 10px 0; }
+    </style>
+</head>
+<body>
+    <h1>YOLOv11 Person Counter (Browser)</h1>
+    <div id="status">モデル読み込み中...</div>
+    <div id="count-display">Count: 0</div>
+
+    <div class="container">
+        <video id="video" width="640" height="480" autoplay playsinline muted></video>
+        <canvas id="canvas" width="640" height="480"></canvas>
+    </div>
+
+    <script>
+        // 設定
+        const MODEL_PATH = './yolo11n.onnx';
+        const CONF_THRESHOLD = 0.5; // 信頼度
+        const IOU_THRESHOLD = 0.45; // 重なり除去の閾値
+        const MODEL_INPUT_SIZE = 640;
+
+        let session;
+        const video = document.getElementById('video');
+        const canvas = document.getElementById('canvas');
+        const ctx = canvas.getContext('2d');
+        const statusDiv = document.getElementById('status');
+        const countDiv = document.getElementById('count-display');
+
+        // 1. モデルのロード
+        async function loadModel() {
+            try {
+                // WASMバックエンドを使用
+                session = await ort.InferenceSession.create(MODEL_PATH, { executionProviders: ['wasm'] });
+                statusDiv.innerText = "モデルロード完了。カメラ起動中...";
+                startCamera();
+            } catch (e) {
+                statusDiv.innerText = "エラー: モデルの読み込みに失敗しました (" + e + ")";
+                statusDiv.style.color = "red";
+            }
+        }
+
+        // 2. Webカメラの起動
+        async function startCamera() {
+            try {
+                const stream = await navigator.mediaDevices.getUserMedia({
+                    video: { facingMode: 'environment', width: 640, height: 480 }
+                });
+                video.srcObject = stream;
+                video.onloadedmetadata = () => {
+                    requestAnimationFrame(detectFrame);
+                };
+                statusDiv.innerText = "稼働中 (Processing)";
+            } catch (e) {
+                statusDiv.innerText = "カメラの起動に失敗しました";
+            }
+        }
+
+        // 3. メインループ
+        async function detectFrame() {
+            if (!session) return;
+
+            // --- 前処理 (Pre-processing) ---
+            // 画像を640x640にリサイズしてCanvasに描画（入力作成用）
+            const tmpCanvas = document.createElement('canvas');
+            tmpCanvas.width = MODEL_INPUT_SIZE;
+            tmpCanvas.height = MODEL_INPUT_SIZE;
+            const tmpCtx = tmpCanvas.getContext('2d');
+            tmpCtx.drawImage(video, 0, 0, MODEL_INPUT_SIZE, MODEL_INPUT_SIZE);
+
+            const imageData = tmpCtx.getImageData(0, 0, MODEL_INPUT_SIZE, MODEL_INPUT_SIZE);
+            const inputTensor = preprocess(imageData.data, MODEL_INPUT_SIZE, MODEL_INPUT_SIZE);
+
+            // --- 推論 (Inference) ---
+            const feeds = { [session.inputNames[0]]: inputTensor };
+            const results = await session.run(feeds);
+            const output = results[session.outputNames[0]].data; // 出力データフラット配列
+
+            // --- 後処理 (Post-processing) ---
+            const boxes = processOutput(output, video.videoWidth, video.videoHeight);
+
+            // --- 描画 (Drawing) ---
+            drawBoxes(boxes);
+
+            requestAnimationFrame(detectFrame);
+        }
+
+        // 画像データをTensorに変換 (正規化 0-255 -> 0.0-1.0)
+        function preprocess(data, width, height) {
+            const float32Data = new Float32Array(3 * width * height);
+            for (let i = 0; i < width * height; i++) {
+                float32Data[i] = data[i * 4] / 255.0;       // R
+                float32Data[width * height + i] = data[i * 4 + 1] / 255.0; // G
+                float32Data[2 * width * height + i] = data[i * 4 + 2] / 255.0; // B
+            }
+            return new ort.Tensor('float32', float32Data, [1, 3, width, height]);
+        }
+
+        // YOLOの出力を解析 (NMS含む)
+        function processOutput(output, imgWidth, imgHeight) {
+            let boxes = [];
+            // YOLOv8/v11の出力シェイプは [1, 84, 8400] (80クラス+4座標)
+            // 8400はアンカー数、84は (cx, cy, w, h, class0_prob, class1_prob...)
+            const numAnchors = 8400;
+            const numClasses = 80;
+            const numAttributes = numClasses + 4; // 84
+
+            for (let i = 0; i < numAnchors; i++) {
+                // クラス0 (Person) のスコアを取得
+                // 配列の並び順に注意: [cx, cy, w, h, cls0, cls1, ...] が 8400個並んでいるわけではなく
+                // [row0_col0, row0_col1... ] のように転置されていることが多いが、
+                // export設定による。通常YOLOv8/11のデフォルト出力は [Batch, Channels, Anchors]
+
+                // output[channel * numAnchors + anchor_index]
+                const class0Prob = output[(4 + 0) * numAnchors + i]; // Person class index = 0
+
+                if (class0Prob > CONF_THRESHOLD) {
+                    const cx = output[0 * numAnchors + i];
+                    const cy = output[1 * numAnchors + i];
+                    const w = output[2 * numAnchors + i];
+                    const h = output[3 * numAnchors + i];
+
+                    // 座標を0-1からピクセル座標へ (入力サイズ640x640に対する割合)
+                    // その後、元の画面サイズ(640x480)に合わせてスケールバック
+                    // 今回は入力とCanvas表示が近いので簡易計算
+                    const x = (cx - w / 2) / MODEL_INPUT_SIZE * imgWidth;
+                    const y = (cy - h / 2) / MODEL_INPUT_SIZE * imgHeight;
+                    const width = (w) / MODEL_INPUT_SIZE * imgWidth;
+                    const height = (h) / MODEL_INPUT_SIZE * imgHeight;
+
+                    boxes.push({ x, y, w: width, h: height, prob: class0Prob });
+                }
+            }
+
+            // NMS (Non-Maximum Suppression) 重なり除去
+            boxes.sort((a, b) => b.prob - a.prob);
+            const result = [];
+            while (boxes.length > 0) {
+                const best = boxes.shift();
+                result.push(best);
+                boxes = boxes.filter(box => iou(best, box) < IOU_THRESHOLD);
+            }
+            return result;
+        }
+
+        // IoU計算
+        function iou(box1, box2) {
+            const x1 = Math.max(box1.x, box2.x);
+            const y1 = Math.max(box1.y, box2.y);
+            const x2 = Math.min(box1.x + box1.w, box2.x + box2.w);
+            const y2 = Math.min(box1.y + box1.h, box2.y + box2.h);
+            const interArea = Math.max(0, x2 - x1) * Math.max(0, y2 - y1);
+            const box1Area = box1.w * box1.h;
+            const box2Area = box2.w * box2.h;
+            return interArea / (box1Area + box2Area - interArea);
+        }
+
+        // 描画
+        function drawBoxes(boxes) {
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+            ctx.font = "20px Arial";
+            ctx.lineWidth = 2;
+
+            countDiv.innerText = `Count: ${boxes.length}`;
+
+            boxes.forEach(box => {
+                ctx.strokeStyle = "#00FF00";
+                ctx.strokeRect(box.x, box.y, box.w, box.h);
+                ctx.fillStyle = "#00FF00";
+                ctx.fillText(`Person ${(box.prob * 100).toFixed(1)}%`, box.x, box.y - 5);
+            });
+        }
+
+        // 開始
+        loadModel();
+    </script>
+</body>
+</html>
